@@ -1,0 +1,528 @@
+"""
+CooLinGo - Carbon Footprint Tracker Backend
+FastAPI + MongoDB. Implements: JWT auth, departments, activities,
+daily activity logging with auto carbon emission calculation,
+eco score tracking, leaderboard, and rewards.
+"""
+from dotenv import load_dotenv
+from pathlib import Path
+
+ROOT_DIR = Path(__file__).parent
+load_dotenv(ROOT_DIR / ".env")
+
+import os
+import logging
+import uuid
+import bcrypt
+import jwt
+from datetime import datetime, timezone, timedelta, date
+from typing import List, Optional, Literal
+
+from fastapi import FastAPI, APIRouter, HTTPException, Depends, Request, Response
+from fastapi.security import HTTPBearer
+from starlette.middleware.cors import CORSMiddleware
+from motor.motor_asyncio import AsyncIOMotorClient
+from pydantic import BaseModel, Field, EmailStr, ConfigDict
+
+
+# ---------- Setup ----------
+mongo_url = os.environ["MONGO_URL"]
+client = AsyncIOMotorClient(mongo_url)
+db = client[os.environ["DB_NAME"]]
+
+JWT_ALGORITHM = "HS256"
+ACCESS_TOKEN_MINUTES = 60 * 24  # 24h for student-friendly UX
+
+app = FastAPI(title="CooLinGo API")
+api = APIRouter(prefix="/api")
+bearer = HTTPBearer(auto_error=False)
+
+
+# ---------- Helpers ----------
+def hash_password(password: str) -> str:
+    return bcrypt.hashpw(password.encode("utf-8"), bcrypt.gensalt()).decode("utf-8")
+
+
+def verify_password(plain: str, hashed: str) -> bool:
+    return bcrypt.checkpw(plain.encode("utf-8"), hashed.encode("utf-8"))
+
+
+def create_access_token(user_id: str, email: str, role: str) -> str:
+    payload = {
+        "sub": user_id,
+        "email": email,
+        "role": role,
+        "exp": datetime.now(timezone.utc) + timedelta(minutes=ACCESS_TOKEN_MINUTES),
+    }
+    return jwt.encode(payload, os.environ["JWT_SECRET"], algorithm=JWT_ALGORITHM)
+
+
+async def get_current_user(request: Request) -> dict:
+    """Extract JWT from Authorization header and load user."""
+    auth_header = request.headers.get("Authorization", "")
+    token = auth_header[7:] if auth_header.startswith("Bearer ") else None
+    if not token:
+        raise HTTPException(status_code=401, detail="Not authenticated")
+    try:
+        payload = jwt.decode(token, os.environ["JWT_SECRET"], algorithms=[JWT_ALGORITHM])
+    except jwt.ExpiredSignatureError:
+        raise HTTPException(status_code=401, detail="Token expired")
+    except jwt.InvalidTokenError:
+        raise HTTPException(status_code=401, detail="Invalid token")
+    user = await db.users.find_one({"id": payload["sub"]}, {"_id": 0, "password_hash": 0})
+    if not user:
+        raise HTTPException(status_code=401, detail="User not found")
+    return user
+
+
+async def require_admin(user: dict = Depends(get_current_user)) -> dict:
+    if user.get("role") != "admin":
+        raise HTTPException(status_code=403, detail="Admin access required")
+    return user
+
+
+# ---------- Models ----------
+class Department(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    id: str = Field(default_factory=lambda: str(uuid.uuid4()))
+    name: str
+    code: str
+
+
+class RegisterIn(BaseModel):
+    name: str
+    email: EmailStr
+    password: str = Field(min_length=6)
+    department_id: str
+    roll_number: Optional[str] = None
+
+
+class LoginIn(BaseModel):
+    email: EmailStr
+    password: str
+
+
+class UserOut(BaseModel):
+    id: str
+    name: str
+    email: str
+    role: str
+    department_id: Optional[str] = None
+    roll_number: Optional[str] = None
+
+
+class TokenOut(BaseModel):
+    access_token: str
+    token_type: str = "bearer"
+    user: UserOut
+
+
+class ActivityIn(BaseModel):
+    name: str
+    category: Literal["transport", "food", "energy", "shopping", "lifestyle", "eco"]
+    emission_factor: float  # kg CO2 per unit
+    unit: str  # e.g., "km", "meal", "hour", "kg"
+    description: Optional[str] = ""
+
+
+class Activity(ActivityIn):
+    model_config = ConfigDict(extra="ignore")
+    id: str = Field(default_factory=lambda: str(uuid.uuid4()))
+
+
+class LogIn(BaseModel):
+    activity_id: str
+    quantity: float = Field(gt=0)
+    log_date: Optional[str] = None  # ISO date YYYY-MM-DD; default today
+
+
+class DailyLog(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    id: str
+    user_id: str
+    activity_id: str
+    activity_name: str
+    category: str
+    quantity: float
+    unit: str
+    emission_kg: float
+    points_delta: int
+    log_date: str
+    created_at: str
+
+
+class Reward(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    id: str
+    name: str
+    description: str
+    threshold: int  # eco_score required
+    icon: str  # phosphor icon name
+
+
+class StudentReward(BaseModel):
+    reward_id: str
+    earned_at: str
+
+
+class LeaderboardEntry(BaseModel):
+    rank: int
+    user_id: str
+    name: str
+    department: str
+    eco_score: int
+    total_emission_kg: float
+
+
+# ---------- Auth Routes ----------
+@api.post("/auth/register", response_model=TokenOut)
+async def register(payload: RegisterIn):
+    email = payload.email.lower()
+    if await db.users.find_one({"email": email}):
+        raise HTTPException(status_code=400, detail="Email already registered")
+    dept = await db.departments.find_one({"id": payload.department_id})
+    if not dept:
+        raise HTTPException(status_code=400, detail="Invalid department")
+
+    user_id = str(uuid.uuid4())
+    user_doc = {
+        "id": user_id,
+        "name": payload.name,
+        "email": email,
+        "password_hash": hash_password(payload.password),
+        "role": "student",
+        "department_id": payload.department_id,
+        "roll_number": payload.roll_number,
+        "eco_score": 1000,  # base score
+        "total_emission_kg": 0.0,
+        "created_at": datetime.now(timezone.utc).isoformat(),
+    }
+    await db.users.insert_one(user_doc)
+    token = create_access_token(user_id, email, "student")
+    return TokenOut(
+        access_token=token,
+        user=UserOut(
+            id=user_id,
+            name=payload.name,
+            email=email,
+            role="student",
+            department_id=payload.department_id,
+            roll_number=payload.roll_number,
+        ),
+    )
+
+
+@api.post("/auth/login", response_model=TokenOut)
+async def login(payload: LoginIn):
+    email = payload.email.lower()
+    user = await db.users.find_one({"email": email})
+    if not user or not verify_password(payload.password, user["password_hash"]):
+        raise HTTPException(status_code=401, detail="Invalid email or password")
+    token = create_access_token(user["id"], email, user["role"])
+    return TokenOut(
+        access_token=token,
+        user=UserOut(
+            id=user["id"],
+            name=user["name"],
+            email=user["email"],
+            role=user["role"],
+            department_id=user.get("department_id"),
+            roll_number=user.get("roll_number"),
+        ),
+    )
+
+
+@api.get("/auth/me", response_model=UserOut)
+async def me(user: dict = Depends(get_current_user)):
+    return UserOut(
+        id=user["id"],
+        name=user["name"],
+        email=user["email"],
+        role=user["role"],
+        department_id=user.get("department_id"),
+        roll_number=user.get("roll_number"),
+    )
+
+
+# ---------- Department Routes ----------
+@api.get("/departments", response_model=List[Department])
+async def list_departments():
+    docs = await db.departments.find({}, {"_id": 0}).to_list(1000)
+    return docs
+
+
+# ---------- Activity Routes ----------
+@api.get("/activities", response_model=List[Activity])
+async def list_activities():
+    docs = await db.activities.find({}, {"_id": 0}).sort("category", 1).to_list(1000)
+    return docs
+
+
+@api.post("/activities", response_model=Activity)
+async def create_activity(payload: ActivityIn, _: dict = Depends(require_admin)):
+    activity = Activity(**payload.model_dump())
+    await db.activities.insert_one(activity.model_dump())
+    return activity
+
+
+@api.delete("/activities/{activity_id}")
+async def delete_activity(activity_id: str, _: dict = Depends(require_admin)):
+    res = await db.activities.delete_one({"id": activity_id})
+    if res.deleted_count == 0:
+        raise HTTPException(status_code=404, detail="Activity not found")
+    return {"ok": True}
+
+
+# ---------- Reward / Eco Score helpers ----------
+async def check_and_grant_rewards(user_id: str, eco_score: int):
+    """Grant any unearned rewards for which the user qualifies."""
+    rewards = await db.rewards.find({"threshold": {"$lte": eco_score}}, {"_id": 0}).to_list(1000)
+    earned = await db.student_rewards.find({"user_id": user_id}, {"_id": 0}).to_list(1000)
+    earned_ids = {r["reward_id"] for r in earned}
+    for r in rewards:
+        if r["id"] not in earned_ids:
+            await db.student_rewards.insert_one({
+                "id": str(uuid.uuid4()),
+                "user_id": user_id,
+                "reward_id": r["id"],
+                "earned_at": datetime.now(timezone.utc).isoformat(),
+            })
+
+
+def calc_points_delta(category: str, emission_kg: float) -> int:
+    """Eco-friendly activities (category 'eco') give positive points,
+    others subtract points proportional to emissions."""
+    if category == "eco":
+        # Eco activity: emission_kg represents kg CO2 saved → reward 5x points
+        return int(round(emission_kg * 10))
+    # Penalty: 1 point per 0.1 kg CO2 emitted (rounded)
+    return -int(round(emission_kg * 10))
+
+
+# ---------- Daily Log Routes ----------
+@api.post("/logs", response_model=DailyLog)
+async def create_log(payload: LogIn, user: dict = Depends(get_current_user)):
+    activity = await db.activities.find_one({"id": payload.activity_id}, {"_id": 0})
+    if not activity:
+        raise HTTPException(status_code=404, detail="Activity not found")
+
+    log_date = payload.log_date or date.today().isoformat()
+    emission_kg = round(activity["emission_factor"] * payload.quantity, 3)
+    points_delta = calc_points_delta(activity["category"], emission_kg)
+
+    log_doc = {
+        "id": str(uuid.uuid4()),
+        "user_id": user["id"],
+        "activity_id": activity["id"],
+        "activity_name": activity["name"],
+        "category": activity["category"],
+        "quantity": payload.quantity,
+        "unit": activity["unit"],
+        "emission_kg": emission_kg,
+        "points_delta": points_delta,
+        "log_date": log_date,
+        "created_at": datetime.now(timezone.utc).isoformat(),
+    }
+    await db.daily_logs.insert_one(log_doc)
+
+    # Update user score (skip negative emission counting for eco activities)
+    emission_increment = emission_kg if activity["category"] != "eco" else 0
+    new_user = await db.users.find_one_and_update(
+        {"id": user["id"]},
+        {"$inc": {"eco_score": points_delta, "total_emission_kg": emission_increment}},
+        return_document=True,
+    )
+    if new_user:
+        await check_and_grant_rewards(user["id"], new_user["eco_score"])
+
+    log_doc.pop("_id", None)
+    return DailyLog(**log_doc)
+
+
+@api.get("/logs/me", response_model=List[DailyLog])
+async def my_logs(user: dict = Depends(get_current_user), limit: int = 50):
+    docs = (
+        await db.daily_logs.find({"user_id": user["id"]}, {"_id": 0})
+        .sort("created_at", -1)
+        .to_list(limit)
+    )
+    return docs
+
+
+@api.get("/score/me")
+async def my_score(user: dict = Depends(get_current_user)):
+    fresh = await db.users.find_one({"id": user["id"]}, {"_id": 0, "password_hash": 0})
+    today = date.today().isoformat()
+    today_logs = await db.daily_logs.find(
+        {"user_id": user["id"], "log_date": today}, {"_id": 0}
+    ).to_list(1000)
+    today_emission = round(sum(l["emission_kg"] for l in today_logs if l["category"] != "eco"), 3)
+    rank_doc = await db.users.count_documents(
+        {"role": "student", "eco_score": {"$gt": fresh.get("eco_score", 0)}}
+    )
+    earned = await db.student_rewards.count_documents({"user_id": user["id"]})
+    return {
+        "eco_score": fresh.get("eco_score", 0),
+        "total_emission_kg": round(fresh.get("total_emission_kg", 0.0), 3),
+        "today_emission_kg": today_emission,
+        "today_log_count": len(today_logs),
+        "rank": rank_doc + 1,
+        "rewards_earned": earned,
+    }
+
+
+# ---------- Leaderboard ----------
+@api.get("/leaderboard", response_model=List[LeaderboardEntry])
+async def leaderboard(limit: int = 20):
+    students = (
+        await db.users.find({"role": "student"}, {"_id": 0, "password_hash": 0})
+        .sort("eco_score", -1)
+        .limit(limit)
+        .to_list(limit)
+    )
+    depts = await db.departments.find({}, {"_id": 0}).to_list(1000)
+    dept_map = {d["id"]: d["name"] for d in depts}
+    out = []
+    for i, s in enumerate(students):
+        out.append(
+            LeaderboardEntry(
+                rank=i + 1,
+                user_id=s["id"],
+                name=s["name"],
+                department=dept_map.get(s.get("department_id", ""), "—"),
+                eco_score=s.get("eco_score", 0),
+                total_emission_kg=round(s.get("total_emission_kg", 0.0), 3),
+            )
+        )
+    return out
+
+
+# ---------- Rewards ----------
+@api.get("/rewards")
+async def list_rewards(user: dict = Depends(get_current_user)):
+    rewards = await db.rewards.find({}, {"_id": 0}).sort("threshold", 1).to_list(1000)
+    earned = await db.student_rewards.find({"user_id": user["id"]}, {"_id": 0}).to_list(1000)
+    earned_map = {e["reward_id"]: e["earned_at"] for e in earned}
+    fresh = await db.users.find_one({"id": user["id"]}, {"_id": 0})
+    score = fresh.get("eco_score", 0) if fresh else 0
+    out = []
+    for r in rewards:
+        out.append(
+            {
+                **r,
+                "earned": r["id"] in earned_map,
+                "earned_at": earned_map.get(r["id"]),
+                "unlocked": score >= r["threshold"],
+            }
+        )
+    return {"eco_score": score, "rewards": out}
+
+
+# ---------- Seeding ----------
+async def seed_data():
+    # Departments
+    if await db.departments.count_documents({}) == 0:
+        await db.departments.insert_many([
+            {"id": str(uuid.uuid4()), "name": "Computer Science", "code": "CSE"},
+            {"id": str(uuid.uuid4()), "name": "Mechanical Engineering", "code": "MEC"},
+            {"id": str(uuid.uuid4()), "name": "Electrical Engineering", "code": "EEE"},
+            {"id": str(uuid.uuid4()), "name": "Civil Engineering", "code": "CIV"},
+            {"id": str(uuid.uuid4()), "name": "Environmental Science", "code": "ENV"},
+            {"id": str(uuid.uuid4()), "name": "Business Administration", "code": "BBA"},
+        ])
+
+    # Admin user
+    admin_email = os.environ.get("ADMIN_EMAIL", "admin@coolingo.com")
+    admin_pw = os.environ.get("ADMIN_PASSWORD", "admin123")
+    existing_admin = await db.users.find_one({"email": admin_email})
+    if not existing_admin:
+        await db.users.insert_one({
+            "id": str(uuid.uuid4()),
+            "name": "Administrator",
+            "email": admin_email,
+            "password_hash": hash_password(admin_pw),
+            "role": "admin",
+            "department_id": None,
+            "roll_number": None,
+            "eco_score": 0,
+            "total_emission_kg": 0.0,
+            "created_at": datetime.now(timezone.utc).isoformat(),
+        })
+
+    # Activities
+    if await db.activities.count_documents({}) == 0:
+        sample = [
+            ("Drive Petrol Car", "transport", 0.21, "km", "Average petrol car emission"),
+            ("Drive Diesel Car", "transport", 0.27, "km", "Average diesel car emission"),
+            ("Bus Ride", "transport", 0.10, "km", "Public bus per passenger"),
+            ("Motorbike Ride", "transport", 0.12, "km", "Two-wheeler petrol"),
+            ("Domestic Flight", "transport", 0.25, "km", "Per passenger short-haul"),
+            ("Beef Meal", "food", 6.0, "meal", "High-impact red meat meal"),
+            ("Chicken Meal", "food", 1.5, "meal", "Average chicken meal"),
+            ("Vegetarian Meal", "food", 0.5, "meal", "Plant-forward meal"),
+            ("Air Conditioner", "energy", 0.9, "hour", "1.5 ton AC running"),
+            ("Laptop Use", "energy", 0.05, "hour", "Average laptop"),
+            ("Hot Water Shower", "energy", 0.4, "shower", "10 minute hot shower"),
+            ("Plastic Bottle", "shopping", 0.08, "bottle", "Single-use plastic"),
+            ("New Clothing Item", "shopping", 8.0, "item", "Avg fast fashion"),
+            ("Cycle to College", "eco", 2.5, "trip", "Saved emissions vs driving"),
+            ("Walk to College", "eco", 1.5, "trip", "Saved emissions vs driving"),
+            ("Plant a Tree", "eco", 21.0, "tree", "Annual CO2 absorbed"),
+            ("Recycle Plastic", "eco", 0.5, "kg", "Recycled vs landfill"),
+            ("Reusable Bottle Use", "eco", 0.3, "day", "Avoid single-use"),
+            ("Carpool", "eco", 1.8, "trip", "Sharing ride saves emissions"),
+        ]
+        await db.activities.insert_many([
+            {
+                "id": str(uuid.uuid4()),
+                "name": n,
+                "category": c,
+                "emission_factor": f,
+                "unit": u,
+                "description": d,
+            }
+            for n, c, f, u, d in sample
+        ])
+
+    # Rewards
+    if await db.rewards.count_documents({}) == 0:
+        await db.rewards.insert_many([
+            {"id": str(uuid.uuid4()), "name": "Sprout", "description": "Earn your first 100 eco points.", "threshold": 1100, "icon": "Leaf"},
+            {"id": str(uuid.uuid4()), "name": "Sapling", "description": "Hit 1,250 eco points.", "threshold": 1250, "icon": "Tree"},
+            {"id": str(uuid.uuid4()), "name": "Forest Guardian", "description": "Reach 1,500 eco points.", "threshold": 1500, "icon": "TreeStructure"},
+            {"id": str(uuid.uuid4()), "name": "Climate Hero", "description": "Cross 2,000 eco points.", "threshold": 2000, "icon": "Lightning"},
+            {"id": str(uuid.uuid4()), "name": "Planet Protector", "description": "Top tier - 3,000 eco points.", "threshold": 3000, "icon": "Globe"},
+        ])
+
+    # Indexes
+    await db.users.create_index("email", unique=True)
+    await db.users.create_index("id", unique=True)
+    await db.activities.create_index("id", unique=True)
+    await db.daily_logs.create_index("user_id")
+    await db.daily_logs.create_index("log_date")
+
+
+# ---------- App config ----------
+app.include_router(api)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_credentials=True,
+    allow_origins=os.environ.get("CORS_ORIGINS", "*").split(","),
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+@app.on_event("startup")
+async def on_startup():
+    await seed_data()
+
+
+@app.on_event("shutdown")
+async def on_shutdown():
+    client.close()
+
+
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger("coolingo")
