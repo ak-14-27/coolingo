@@ -1,0 +1,62 @@
+/**
+ * CooLinGo - Carbon Footprint Tracker
+ * Node.js + Express + MySQL backend.
+ *
+ * Mirrors the FastAPI backend's REST API and pushes business logic
+ * (carbon calc, score update, reward grant) into MySQL stored
+ * procedures / triggers / functions — see /database/coolingo_mysql_schema.sql.
+ *
+ * Run:
+ *   1. `mysql -u root -p < ../database/coolingo_mysql_schema.sql`
+ *   2. Copy `.env.example` → `.env` and fill DB creds.
+ *   3. `npm install && npm start`
+ */
+require("dotenv").config();
+const express = require("express");
+const cors = require("cors");
+const bcrypt = require("bcryptjs");
+const pool = require("./config/db");
+const apiRoutes = require("./routes");
+
+const app = express();
+app.use(express.json());
+app.use(
+  cors({
+    origin: process.env.CORS_ORIGIN || "*",
+    credentials: false,
+  })
+);
+
+// Mount all routes under /api (matches frontend's REACT_APP_BACKEND_URL/api)
+app.use("/api", apiRoutes);
+
+// Health
+app.get("/api/", (_req, res) => res.json({ message: "CooLinGo Node backend OK" }));
+
+// One-off: ensure admin user exists with the .env password
+async function seedAdmin() {
+  const email = (process.env.ADMIN_EMAIL || "admin@coolingo.com").toLowerCase();
+  const pw = process.env.ADMIN_PASSWORD || "admin123";
+  const [rows] = await pool.query("SELECT student_id, password_hash FROM Student WHERE email=?", [email]);
+  const hash = bcrypt.hashSync(pw, 10);
+  if (!rows.length) {
+    await pool.query(
+      "INSERT INTO Student (name, email, password_hash, role) VALUES (?,?,?,'admin')",
+      ["Administrator", email, hash]
+    );
+    console.log(`[seed] admin created → ${email}`);
+  } else if (!bcrypt.compareSync(pw, rows[0].password_hash)) {
+    await pool.query("UPDATE Student SET password_hash=? WHERE email=?", [hash, email]);
+    console.log("[seed] admin password updated");
+  }
+}
+
+const PORT = process.env.PORT || 8001;
+app.listen(PORT, async () => {
+  try {
+    await seedAdmin();
+  } catch (e) {
+    console.warn("[seed] skipped:", e.message);
+  }
+  console.log(`CooLinGo Node API listening on http://localhost:${PORT}`);
+});
