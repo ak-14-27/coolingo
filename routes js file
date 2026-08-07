@@ -1,0 +1,31 @@
+/**
+ * REST routes — every route is prefixed with /api in server.js.
+ * Auth & role middlewares are applied per route as needed.
+ */
+const router = require("express").Router();
+const auth = require("./controllers/authController");
+const activities = require("./controllers/activityController");
+const core = require("./controllers/coreController");
+const { authRequired, adminOnly } = require("./middleware/auth");
+
+// ---- Auth ----
+router.post("/auth/register", auth.register);
+router.post("/auth/login", auth.login);
+router.get("/auth/me", authRequired, auth.me);
+
+// ---- Public reads ----
+router.get("/departments", core.departments);
+router.get("/activities", activities.list);
+
+// ---- Student ----
+router.post("/logs", authRequired, core.create);
+router.get("/logs/me", authRequired, core.myLogs);
+router.get("/score/me", authRequired, core.myScore);
+router.get("/leaderboard", core.leaderboard);
+router.get("/rewards", authRequired, core.rewards);
+
+// ---- Admin ----
+router.post("/activities", authRequired, adminOnly, activities.create);
+router.delete("/activities/:id", authRequired, adminOnly, activities.remove);
+
+module.exports = router;
